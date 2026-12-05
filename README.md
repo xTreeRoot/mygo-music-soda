@@ -71,3 +71,9 @@ Node 与 Python 仅用于开发测试和打包。运行时使用宿主网络与�
 ### 0.4.7
 
 新增 `addToPlaylist`：复用现有账号 Cookie、设备登记和本人歌单列表，按官方 PC 的 `MAppendPlaylistMedia` 合同提交 `/luna/pc/me/playlist/media/append`。拒绝系统、外部收藏及其他账号歌单；有歧义的写入失败不自动重试。平台可能要求额外风控签名/验证，错误会原样作为操作失败反馈；真实账号写入尚未验收，不宣称绕过风控。接口与字段另对照 lane128/mygo-music-qishui 的 helper/library-actions.mjs（只参考合同，未复制其代码或原生签名库）。
+
+## 四端通用包
+
+桌面、iOS、Android 和 NAS 使用同一个 `id`、版本和 `dist/plugin-universal.zip`。NAS 在运行山海的设备端执行同一份插件，不在浏览器存储账号；账号、设置和下载仍各自隔离。安装和更新代码不搬运其他设备的 Cookie，也不删除原有私有数据。不同宿主仅按已实现能力开放登录、BT 和解码入口。
+
+构建：`python3 scripts/package-universal.py --esbuild /absolute/path/to/esbuild`。输出仅包含公开源码构建结果、清单、许可证和说明；`UNIVERSAL.json` 记录四端目标及每个文件的 SHA-256。真实账号和会员内容需分别验收，不以离线合同测试代替。
