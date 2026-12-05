@@ -26,6 +26,7 @@ const LOGIN_MS = 210000;
 const PAGE_SIZE = 50;
 let loginAttempt;
 let accountRevision = 0;
+let stagedSession;
 
 function fail(message) {
   const error = new Error(message);
@@ -161,10 +162,13 @@ function storedAccount() {
   return stored?.version === 1 && accountID(stored.id) && Array.isArray(stored.cookies) && stored.cookies.length <= 128 ? stored : null;
 }
 
+function libraryCookie(cookie) {
+  return typeof cookie?.name === 'string' && !cookie.name.startsWith('passport_csrf_') &&
+    [ACCOUNT_PATH, LIBRARY_PATH, PRIVATE_DETAIL_PATH].some(path => cookieApplies(cookie, path));
+}
+
 function saveAccount(profile, cookies, active) {
-  const forLibrary = cookies.filter(cookie => !cookie.name.startsWith('passport_csrf_') &&
-    [ACCOUNT_PATH, LIBRARY_PATH, PRIVATE_DETAIL_PATH].some(path => cookieApplies(cookie, path)));
-  host.storage.set(SESSION_KEY, { version: 1, id: profile.id, cookies: forLibrary, active });
+  host.storage.set(SESSION_KEY, { version: 1, id: profile.id, cookies: cookies.filter(libraryCookie), active });
 }
 
 async function verifiedProfile(jar, signal) {
@@ -315,6 +319,7 @@ async function scanQR(attempt, jar) {
 export function cancelSignIn() {
   loginAttempt?.controller.abort();
   loginAttempt = undefined;
+  stagedSession = undefined;
 }
 
 export async function signIn() {
@@ -364,6 +369,67 @@ export async function account() {
     host.storage.set(SESSION_KEY, { ...saved, active: false });
     return null;
   }
+}
+
+function transferableJar(cookies) {
+  if (!Array.isArray(cookies) || cookies.length > 128) return null;
+  const jar = [];
+  const scopes = new Set();
+  for (const cookie of cookies) {
+    if (!libraryCookie(cookie) || cookie.value.length > 8192 ||
+        (cookie.expires != null && !Number.isSafeInteger(cookie.expires))) return null;
+    const { name, value, domain, path, expires } = cookie;
+    const scope = JSON.stringify([name, domain, path]);
+    if (scopes.has(scope)) return null;
+    scopes.add(scope);
+    jar.push({ name, value, domain, path, ...(expires == null ? {} : { expires }) });
+  }
+  return sessionPresent(jar) && JSON.stringify(jar).length <= 90_000 ? jar : null;
+}
+
+export async function exportSession() {
+  const saved = storedAccount();
+  const cookies = saved?.active && transferableJar(saved.cookies.filter(libraryCookie));
+  if (!cookies || loginAttempt) throw loginRequired();
+  const revision = accountRevision;
+  const profile = await verifiedProfile(cookies);
+  if (revision !== accountRevision || loginAttempt || profile.id !== saved.id) throw loginRequired();
+  const verified = transferableJar(cookies.filter(libraryCookie));
+  if (!verified) throw loginRequired();
+  saveAccount(profile, verified, true);
+  return { format: 1, account_id: profile.id, account_label: profile.name, session: { cookies: verified } };
+}
+
+export async function validateSession(input) {
+  stagedSession = undefined;
+  if (input?.format !== 1 || accountID(input.account_id) !== input.account_id || loginAttempt || storedAccount()?.active) return null;
+  const jar = transferableJar(input.session?.cookies);
+  if (!jar) return null;
+  const candidate = { revision: accountRevision, input: JSON.stringify(jar) };
+  stagedSession = candidate;
+  try {
+    const profile = await verifiedProfile(jar);
+    if (stagedSession !== candidate || accountRevision !== candidate.revision || profile.id !== input.account_id) return null;
+    candidate.verified = { profile, jar };
+    return profile;
+  } catch (error) {
+    if (stagedSession !== candidate || error.code === 'signIn') return null;
+    throw error;
+  } finally {
+    if (!candidate.verified && stagedSession === candidate) stagedSession = undefined;
+  }
+}
+
+export function commitSession(input) {
+  const candidate = stagedSession;
+  stagedSession = undefined;
+  if (!candidate?.verified || candidate.revision !== accountRevision || storedAccount()?.active || loginAttempt || input?.format !== 1) return null;
+  const { profile, jar } = candidate.verified;
+  if (input.account_id !== profile.id || input.account?.id !== profile.id || !sessionPresent(jar) ||
+      JSON.stringify(transferableJar(input.session?.cookies)) !== candidate.input) return null;
+  saveAccount(profile, jar, true);
+  accountRevision++;
+  return profile;
 }
 
 export function signOut() {
@@ -484,6 +550,35 @@ export async function liked({ offset = 0 } = {}) {
     return { tracks: tracks.slice(offset, offset + PAGE_SIZE), more: offset + PAGE_SIZE < tracks.length };
   });
 }
+
+// MAppendPlaylistMedia 的 JSON 合同来自官方 PC 客户端；写操作不自动重放。
+async function changePlatformPlaylist({ id, trackIds }, add) {
+  const playlistID = typeof id === 'string' && id.startsWith('account:') ? accountID(id.slice(8)) : '';
+  if (!playlistID || !Array.isArray(trackIds) || !trackIds.length || trackIds.length > 1000 || trackIds.some(value => !accountID(value))) {
+    throw fail('平台歌单或歌曲编号无效');
+  }
+  const ids = [...new Set(trackIds.map(accountID))];
+  return withLibrary(async (owner, jar) => {
+    const revision = accountRevision;
+    const row = (await libraryRows(jar)).get(playlistID);
+    if (!row || accountID(row.owner?.id) !== owner || ![2, 3, 11].includes(Number(row.type))) throw fail('只能添加到本人创建的普通汽水歌单');
+    if (revision !== accountRevision) throw loginRequired();
+    const device = host.storage.get(DEVICE_KEY);
+    if (!accountID(device?.id) || !accountID(device?.install)) throw loginRequired();
+    const body = JSON.stringify({ playlist_id: playlistID, media: ids.map(value => ({ id: value, type: 'track' })) });
+    await accountRequest(LIBRARY_PATH + '/media/' + (add ? 'append' : 'delete'), {
+      aid: APP_ID, app_name: 'luna_pc', region: 'cn', geo_region: 'cn', os_region: 'cn', sim_region: '',
+      device_id: device.id, iid: device.install, cdid: '', fp: device.id, version_name: CLIENT_VERSION, version_code: '30070000',
+      channel: 'official', build_mode: 'master', network_carrier: '', ac: 'wifi', tz_name: 'Asia/Shanghai', resolution: '',
+      device_platform: 'windows', device_type: 'Windows', os_version: 'Windows 10',
+    }, jar, { body, headers: { 'Content-Type': 'application/json; charset=utf-8', 'User-Agent': 'LunaPC/3.7.0(452316191)',
+      'X-SS-STUB': host.crypto.md5(body).toUpperCase(), 'X-Luna-Background-Type': 'foreground',
+      'X-Luna-Is-Background-Req': '0', 'X-Luna-Is-Local-User': '0' } });
+  });
+}
+
+export function addToPlaylist(input) { return changePlatformPlaylist(input, true); }
+export function removeFromPlaylist(input) { return changePlatformPlaylist(input, false); }
 
 async function request(path, body) {
   const response = await fetch(API + path, {
