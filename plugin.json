@@ -1,7 +1,7 @@
 {
   "id": "soda",
   "name": "汽水音乐",
-  "version": "0.4.8",
+  "version": "0.4.10",
   "minAppVersion": "0.1.27",
   "main": "index.js",
   "playback": "stream",
@@ -18,7 +18,9 @@
       "lf3-cdn-tos.bytescm.com",
       "lf6-cdn-tos.bytescm.com",
       "lf-luna.qishui.com",
-      "auth.zijieapi.com"
+      "auth.zijieapi.com",
+      "p3-luna.douyinpic.com",
+      "p6-luna.douyinpic.com"
     ]
   },
   "navigation": [
@@ -27,9 +29,14 @@
       "builtin": "home"
     },
     {
-      "title": "风格与场景",
-      "page": "categories",
-      "icon": "note"
+      "title": "推荐",
+      "builtin": "stations",
+      "icon": "star"
+    },
+    {
+      "title": "听歌模式",
+      "page": "scene-modes",
+      "icon": "radio"
     },
     {
       "title": "喜欢的歌曲",
@@ -39,13 +46,18 @@
   "discovery": [
     {
       "id": "recommended",
-      "title": "精选歌单",
+      "title": "探索更多新模式",
       "page": "recommended"
     },
     {
+      "id": "stations",
+      "title": "推荐",
+      "builtin": "stations"
+    },
+    {
       "id": "categories",
-      "title": "风格与场景",
-      "page": "categories"
+      "title": "听歌模式",
+      "page": "scene-modes"
     },
     {
       "id": "liked",

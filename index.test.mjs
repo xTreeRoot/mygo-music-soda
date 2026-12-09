@@ -79,46 +79,6 @@ test('video_model is not a video capability and only native AAC reaches the play
   assert.equal(plugin.video, undefined);
 });
 
-test('discover shows real playlist artwork and category shortcuts without loading a random playlist', async () => {
-  const requests = [];
-  const playlists = Array.from({ length: 8 }, (_, index) => ({ id: 100 + index, name: `List ${index}`, url_cover: `https://cover.test/playlist-${index}` }));
-  const categories = Array.from({ length: 7 }, (_, index) => ({ type: 'radio', entity: { radio: { radio_id: 200 + index, radio_name: `Mood ${index}` } },
-    style: { desc: `Description ${index}`, cover_url_list: [`https://cover.test/category-${index}`] } }));
-  globalThis.fetch = async (url, options) => {
-    const path = new URL(url).pathname;
-    requests.push(path);
-    const answers = {
-      '/luna/discover/mix': { inner_block: [{ resources: playlists.map(playlist => ({ entity: { playlist } })) }] },
-      '/luna/discover': { blocks: [{ inner_block: [{ resources: categories }] }] },
-      '/luna/feed/radio/tracks': { items: [{ track: { id: '301', name: 'Category track' } }] },
-    };
-    assert.ok(answers[path], path);
-    if (path === '/luna/feed/radio/tracks') assert.equal(JSON.parse(options.body).radio_id, '200');
-    return { ok: true, json: async () => answers[path] };
-  };
-  const plugin = await import(`./index.js?test=${++sequence}`);
-  const home = await plugin.home();
-  assert.deepEqual(requests, ['/luna/discover/mix', '/luna/discover']);
-  const [featured, moods] = home.sections;
-  assert.equal(featured.playlists.length, 5);
-  assert.equal(featured.playlists[0].imageUrl, playlists[0].url_cover);
-  assert.equal(moods.links.length, 5);
-  assert.equal(moods.links[0].imageUrl, categories[0].style.cover_url_list[0]);
-  assert.equal((await plugin.browse({ page: featured.morePage })).sections[0].playlists.length, 8);
-  assert.equal((await plugin.browse({ page: moods.morePage })).sections[0].links.length, 7);
-  assert.equal((await plugin.browse({ page: moods.links[0].page })).sections[0].tracks[0].name, 'Category track');
-});
-
-test('a recommendation outage keeps categories accessible', async () => {
-  globalThis.fetch = async url => new URL(url).pathname.endsWith('/mix') ? { ok: false, status: 503 } : {
-    ok: true, json: async () => ({ blocks: [{ inner_block: [{ resources: [{ type: 'radio', entity: { radio: { radio_id: 200, radio_name: 'Mood' } } }] }] }] }),
-  };
-  const plugin = await import(`./index.js?test=${++sequence}`);
-  const home = await plugin.home();
-  assert.ok(home.sections.flatMap(section => section.links || []).some(link => link.page === 'radio:200'));
-  assert.ok(home.sections.flatMap(section => section.links || []).some(link => link.page === 'recommended'));
-});
-
 const accountOrigin = 'https://api.qishui.com';
 const fixtureAccount = '9012345678901234561';
 const fixtureList = '9012345678901234562';
@@ -497,11 +457,12 @@ test('cancelling anonymous registration rejects a late identity before storage o
 
 test('browser sign-in keeps SDK and cookies in one page and verifies the returned session before saving', async context => {
   fastPolling(context);
-  const { storage, requests } = accountFixture();
+  const { storage, requests, prompts, reply } = accountFixture();
   host.capabilities = { webSignInHTML: true };
   let pages = 0;
   host.webSignIn = async options => {
     pages++;
+    assert.equal(prompts.at(-1).text, '请在打开的窗口中完成扫码登录');
     assert.equal(options.url, accountOrigin + '/passport/');
     assert.equal(options.cookiesOf, accountOrigin + '/');
     assert.deepEqual(options.until, ['sessionid']);
@@ -510,11 +471,47 @@ test('browser sign-in keeps SDK and cookies in one page and verifies the returne
     assert.ok(options.html.includes(fixtureDevice.install));
     return { cookie: 'sessionid=fixture-browser-session; passport_csrf_token=fixture-browser-csrf' };
   };
+  const profile = reply.get(mePath);
+  reply.set(mePath, (...args) => {
+    assert.equal(prompts.at(-1).text, '扫码已确认，正在验证汽水音乐账号…');
+    assert.equal(storage.has('qishuiAccount'), false);
+    return profile(...args);
+  });
   const plugin = await import(`./index.js?test=${++sequence}`);
   assert.equal((await plugin.signIn()).id, fixtureAccount);
   assert.equal(pages, 1);
   assert.deepEqual(requests.map(item => item.url.pathname), [devicePath, mePath]);
   assert.deepEqual(storage.get('qishuiAccount').cookies.map(item => item.name), ['sessionid']);
+});
+
+test('like and unlike use authenticated platform collection writes exactly once', async context => {
+  fastPolling(context);
+  const { storage, requests, reply } = accountFixture();
+  const plugin = await import(`./index.js?test=${++sequence}`);
+  await plugin.signIn();
+  const path = '/luna/pc/me/collection/media';
+  for (const on of [true, false]) {
+    reply.set(path + (on ? '' : '/delete'), (url, options) => {
+      assert.equal(options.method, 'POST');
+      assert.equal(options.headers.Cookie, 'sessionid=fixture-session');
+      assert.equal(options.headers['X-SS-STUB'], createHash('md5').update(options.body).digest('hex').toUpperCase());
+      assert.equal(url.searchParams.get('device_id'), fixtureDevice.id);
+      assert.deepEqual(JSON.parse(options.body), { ...(on ? { scene: '' } : {}), media: [{ id: fixtureTrack, type: 'track' }] });
+      return response({ status_code: 0 });
+    });
+    await plugin.like({ id: fixtureTrack, on });
+  }
+  const writes = () => requests.filter(row => row.url.pathname.startsWith(path));
+  assert.equal(writes().length, 2);
+  for (const input of [{ id: 'invalid', on: true }, { id: fixtureTrack, on: 1 }]) await assert.rejects(plugin.like(input));
+  assert.equal(writes().length, 2);
+  reply.set(path, () => { throw new TypeError('ambiguous write'); });
+  await assert.rejects(plugin.like({ id: fixtureTrack, on: true }), { code: 'network' });
+  assert.equal(writes().length, 3);
+  assert.equal(storage.get('qishuiAccount').active, true);
+  plugin.signOut();
+  await assert.rejects(plugin.like({ id: fixtureTrack, on: true }), { code: 'signIn' });
+  assert.equal(writes().length, 3);
 });
 
 test('browser failures and late completion after cancellation preserve the previous account', async context => {

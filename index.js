@@ -1,5 +1,6 @@
 import { loginHTML } from './login-page.js';
 import { playbackResource } from './playback.js';
+import { createDiscovery } from './discovery.js';
 
 const API = 'https://beta-luna.douyin.com';
 const WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36';
@@ -268,6 +269,7 @@ async function scanQR(attempt, jar) {
   host.signInPrompt({ text: '正在初始化汽水音乐登录…' });
   const device = await loginDevice(attempt, jar);
   if (globalThis.host?.capabilities?.webSignInHTML === true) {
+    host.signInPrompt({ text: '请在打开的窗口中完成扫码登录' });
     const result = await host.webSignIn({ url: ACCOUNT_API + '/passport/', cookiesOf: ACCOUNT_API + '/', until: ['sessionid'], userAgent: WEB_UA, html: loginHTML(device) });
     checkLogin(attempt);
     if (typeof result?.cookie !== 'string' || result.cookie.length > 65536 || /[\r\n]/.test(result.cookie)) throw loginRequired();
@@ -339,6 +341,8 @@ export async function signIn() {
     if (!profile) {
       jar = [];
       await scanQR(attempt, jar);
+      checkLogin(attempt);
+      host.signInPrompt({ text: '扫码已确认，正在验证汽水音乐账号…' });
       profile = await readLogin(attempt, () => verifiedProfile(jar, attempt.controller.signal),
         () => host.signInPrompt({ text: '网络连接已中断，正在读取已授权账号…' }));
     }
@@ -551,6 +555,31 @@ export async function liked({ offset = 0 } = {}) {
   });
 }
 
+/** 收藏写入沿用官方 PC 的 CollectMedia/UncollectMedia 合同，失败不重放。 */
+export async function like({ id, on }) {
+  if (!accountID(id) || typeof on !== 'boolean') throw fail('歌曲编号或喜欢状态无效');
+  return withLibrary(async (_, jar) => {
+    await writeAccount('/luna/pc/me/collection/media' + (on ? '' : '/delete'), {
+      ...(on ? { scene: '' } : {}), media: [{ id: accountID(id), type: 'track' }],
+    }, jar);
+  });
+}
+
+/** 账号写入共用已核对的设备、PC 参数和正文摘要，不自动重试。 */
+async function writeAccount(path, value, jar) {
+  const device = host.storage.get(DEVICE_KEY);
+  if (!accountID(device?.id) || !accountID(device?.install)) throw loginRequired();
+  const body = JSON.stringify(value);
+  await accountRequest(path, {
+    aid: APP_ID, app_name: 'luna_pc', region: 'cn', geo_region: 'cn', os_region: 'cn', sim_region: '',
+    device_id: device.id, iid: device.install, cdid: '', fp: device.id, version_name: CLIENT_VERSION, version_code: '30070000',
+    channel: 'official', build_mode: 'master', network_carrier: '', ac: 'wifi', tz_name: 'Asia/Shanghai', resolution: '',
+    device_platform: 'windows', device_type: 'Windows', os_version: 'Windows 10',
+  }, jar, { body, headers: { 'Content-Type': 'application/json; charset=utf-8', 'User-Agent': 'LunaPC/3.7.0(452316191)',
+    'X-SS-STUB': host.crypto.md5(body).toUpperCase(), 'X-Luna-Background-Type': 'foreground',
+    'X-Luna-Is-Background-Req': '0', 'X-Luna-Is-Local-User': '0' } });
+}
+
 // MAppendPlaylistMedia 的 JSON 合同来自官方 PC 客户端；写操作不自动重放。
 async function changePlatformPlaylist({ id, trackIds }, add) {
   const playlistID = typeof id === 'string' && id.startsWith('account:') ? accountID(id.slice(8)) : '';
@@ -563,17 +592,9 @@ async function changePlatformPlaylist({ id, trackIds }, add) {
     const row = (await libraryRows(jar)).get(playlistID);
     if (!row || accountID(row.owner?.id) !== owner || ![2, 3, 11].includes(Number(row.type))) throw fail('只能添加到本人创建的普通汽水歌单');
     if (revision !== accountRevision) throw loginRequired();
-    const device = host.storage.get(DEVICE_KEY);
-    if (!accountID(device?.id) || !accountID(device?.install)) throw loginRequired();
-    const body = JSON.stringify({ playlist_id: playlistID, media: ids.map(value => ({ id: value, type: 'track' })) });
-    await accountRequest(LIBRARY_PATH + '/media/' + (add ? 'append' : 'delete'), {
-      aid: APP_ID, app_name: 'luna_pc', region: 'cn', geo_region: 'cn', os_region: 'cn', sim_region: '',
-      device_id: device.id, iid: device.install, cdid: '', fp: device.id, version_name: CLIENT_VERSION, version_code: '30070000',
-      channel: 'official', build_mode: 'master', network_carrier: '', ac: 'wifi', tz_name: 'Asia/Shanghai', resolution: '',
-      device_platform: 'windows', device_type: 'Windows', os_version: 'Windows 10',
-    }, jar, { body, headers: { 'Content-Type': 'application/json; charset=utf-8', 'User-Agent': 'LunaPC/3.7.0(452316191)',
-      'X-SS-STUB': host.crypto.md5(body).toUpperCase(), 'X-Luna-Background-Type': 'foreground',
-      'X-Luna-Is-Background-Req': '0', 'X-Luna-Is-Local-User': '0' } });
+    await writeAccount(LIBRARY_PATH + '/media/' + (add ? 'append' : 'delete'), {
+      playlist_id: playlistID, media: ids.map(value => ({ id: value, type: 'track' })),
+    }, jar);
   });
 }
 
@@ -590,8 +611,8 @@ async function request(path, body) {
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   if (!response.ok) throw new Error('汽水音乐请求失败：HTTP ' + response.status);
-  const data = await response.json();
-  const status = data.status_info?.status_code ?? data.status_code ?? 0;
+  const data = typeof response.text === 'function' ? parseAccountJSON(await response.text()) : await response.json();
+  const status = data.status_info?.status_code ?? data.status_info?.code ?? data.status_code ?? 0;
   if (status !== 0) throw new Error(data.status_info?.status_msg || '汽水音乐暂时无法提供此内容');
   return data;
 }
@@ -599,10 +620,11 @@ async function request(path, body) {
 function image(value) {
   if (typeof value === 'string') return /^https:\/\//.test(value) ? value : '';
   if (!value) return '';
-  const base = value.urls?.[0] || value.url || '';
+  const base = value.urls?.find(url => /^https:\/\//.test(url)) || value.url || '';
   if (!/^https:\/\//.test(base)) return '';
-  const url = value.need_complete_url || !value.uri || base.includes(value.uri) ? base : base + value.uri;
-  return value.template_prefix && !url.includes('~tplv-') ? url + '~' + value.template_prefix + '-image.image' : url;
+  if (value.need_complete_url) return base;
+  const url = !value.uri || base.includes(value.uri) ? base : base.replace(/\/$/, '') + '/' + value.uri.replace(/^\//, '');
+  return value.template_prefix && !url.includes('~') ? url + '~' + value.template_prefix + '-resize:240:240.png' : url;
 }
 
 function song(track) {
@@ -627,40 +649,26 @@ function collection(p) {
   };
 }
 
-async function recommendations() {
-  const data = await request('/luna/discover/mix', { count: 8 });
-  const playlists = [];
-  const ids = new Set();
-  for (const block of data.inner_block || []) {
-    for (const resource of block.resources || []) {
-      const p = resource.entity?.playlist || resource.playlist;
-      if (p?.id && !ids.has(String(p.id))) {
-        playlists.push(collection(p));
-        ids.add(String(p.id));
-      }
-    }
+async function discoveryRequest(path, body) {
+  const revision = accountRevision;
+  if (path === '/luna/feed/song-tab') {
+    const saved = storedAccount();
+    const data = await accountRequest('/luna/pc/feed/song-tab', {}, saved?.active ? [...saved.cookies] : [], {
+      body: JSON.stringify(body), headers: { 'Content-Type': 'application/json', 'User-Agent': 'LunaPC/3.7.0(452316191)' },
+    });
+    if (revision !== accountRevision) throw loginRequired();
+    return data;
   }
-  if (!playlists.length) throw new Error('汽水音乐暂时没有返回推荐歌单，请稍后刷新');
-  return playlists;
+  const data = await request(path, body);
+  if (revision !== accountRevision) throw loginRequired();
+  return data;
 }
 
-export async function home() {
-  const [recommended, moods] = await Promise.allSettled([recommendations(), categories()]);
-  if (recommended.status === 'rejected' && moods.status === 'rejected') throw recommended.reason;
-  const limit = 5;
-  const sections = [];
-  if (recommended.status === 'fulfilled') {
-    sections.push({ title: '精选歌单', playlists: recommended.value.slice(0, limit),
-      morePage: recommended.value.length > limit ? 'recommended' : undefined });
-  }
-  if (moods.status === 'fulfilled') {
-    sections.push({ title: '风格与场景', links: moods.value.slice(0, limit),
-      morePage: moods.value.length > limit ? 'categories' : undefined });
-  }
-  if (recommended.status === 'rejected') sections.push({ title: '精选歌单', links: [{ title: '查看推荐歌单', page: 'recommended' }] });
-  if (moods.status === 'rejected') sections.push({ title: '风格与场景', links: [{ title: '查看音乐分类', page: 'categories' }] });
-  return { title: '汽水音乐', sections };
-}
+const discovery = createDiscovery({ request: discoveryRequest, image, song, fail, revision: () => accountRevision });
+
+export async function home() { return discovery.home(); }
+export async function stations() { return discovery.stations(); }
+export async function stationNext({ id }) { return discovery.stationNext(id); }
 
 export async function playlist({ id }) {
   id = String(id);
@@ -752,37 +760,7 @@ export async function lyrics({ id }) {
   return lines.length ? { lines } : { lrc: content };
 }
 
-let categoryCache = null;
-
-async function categories() {
-  if (categoryCache && categoryCache.until > Date.now()) return categoryCache.items;
-  const data = await request('/luna/discover', {});
-  const found = new Map();
-  for (const block of data.blocks || []) {
-    for (const inner of block.inner_block || []) {
-      for (const resource of inner.resources || []) {
-        if (resource.type !== 'radio') continue;
-        const radio = resource.entity?.radio;
-        const style = resource.style || {};
-        const id = String(radio?.radio_id || resource.resource_id || '');
-        if (!/^\d+$/.test(id)) continue;
-        found.set(id, {
-          id,
-          title: radio?.radio_name || style.title || inner.title || '音乐分类',
-          subtitle: style.desc || '',
-          imageUrl: image(style.cover_url_list?.[0] || radio?.url_cover),
-          page: 'radio:' + id,
-        });
-      }
-    }
-  }
-  const items = [...found.values()];
-  if (!items.length) throw fail('汽水音乐暂时没有返回分类，请稍后刷新');
-  categoryCache = { until: Date.now() + 60000, items };
-  return items;
-}
-
-export async function browse({ page }) {
+export async function browse({ page, offset = 0 }) {
   if (page === LOGIN_PAGE) {
     const all = await playlists();
     return { title: '我的汽水音乐', sections: [
@@ -791,28 +769,7 @@ export async function browse({ page }) {
       { title: '系统歌单', playlists: all.filter(list => list.mine && list.fixed) },
     ] };
   }
-  if (page === 'recommended') {
-    return { title: '精选歌单', sections: [{ playlists: await recommendations() }] };
-  }
-  if (page === 'categories') {
-    return { title: '风格与场景', sections: [{ links: await categories() }] };
-  }
-  if (page.startsWith('radio:')) {
-    const id = page.slice(6);
-    if (!/^\d+$/.test(id)) throw fail('分类 ID 无效');
-    const all = await categories();
-    const category = all.find(item => item.id === id);
-    const data = await request('/luna/feed/radio/tracks', { radio_id: id, count: 30, cursor: '' });
-    const tracks = [];
-    const ids = new Set();
-    for (const item of data.items || []) {
-      const track = item.entity?.track_wrapper?.track || item.entity?.track || item.track;
-      if (track?.id && !ids.has(String(track.id))) { tracks.push(song(track)); ids.add(String(track.id)); }
-    }
-    if (!tracks.length) throw fail('这个分类暂时没有可用歌曲');
-    return { title: category?.title || '分类音乐', subtitle: category?.subtitle || '', sections: [{ tracks }] };
-  }
-  throw fail('没有这个页面');
+  return discovery.browse({ page, offset });
 }
 
 // 歌手目录沿用 PC 客户端公开合同；游标按账号代次隔离，避免切换账号后续页串用。
