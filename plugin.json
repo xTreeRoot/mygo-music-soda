@@ -1,7 +1,7 @@
 {
   "id": "soda",
   "name": "汽水音乐",
-  "version": "0.4.10",
+  "version": "0.4.11",
   "minAppVersion": "0.1.27",
   "main": "index.js",
   "playback": "stream",
@@ -50,19 +50,14 @@
       "page": "recommended"
     },
     {
-      "id": "stations",
-      "title": "推荐",
-      "builtin": "stations"
-    },
-    {
-      "id": "categories",
-      "title": "听歌模式",
-      "page": "scene-modes"
-    },
-    {
       "id": "liked",
       "title": "喜欢的歌曲",
       "builtin": "liked"
+    },
+    {
+      "id": "categories",
+      "title": "推荐",
+      "builtin": "stations"
     }
   ]
 }

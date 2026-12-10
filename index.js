@@ -448,6 +448,7 @@ export function signOutAndClearCache() {
   signOut();
   host.storage.remove(SESSION_KEY);
   host.storage.remove(DEVICE_KEY);
+  host.storage.remove('qishuiFeedFirstUse');
   pendingDetails.clear();
   lyricsCache.clear();
   artistCursors.clear();
@@ -559,20 +560,22 @@ export async function liked({ offset = 0 } = {}) {
 export async function like({ id, on }) {
   if (!accountID(id) || typeof on !== 'boolean') throw fail('歌曲编号或喜欢状态无效');
   return withLibrary(async (_, jar) => {
-    await writeAccount('/luna/pc/me/collection/media' + (on ? '' : '/delete'), {
+    await pcRequest('/luna/pc/me/collection/media' + (on ? '' : '/delete'), {
       ...(on ? { scene: '' } : {}), media: [{ id: accountID(id), type: 'track' }],
     }, jar);
   });
 }
 
-/** 账号写入共用已核对的设备、PC 参数和正文摘要，不自动重试。 */
-async function writeAccount(path, value, jar) {
-  const device = host.storage.get(DEVICE_KEY);
-  if (!accountID(device?.id) || !accountID(device?.install)) throw loginRequired();
+/** PC 发现、推荐和账号写入复用同一设备身份、客户端参数与正文摘要；不自动重试。 */
+async function pcRequest(path, value, jar) {
+  const device = globalThis.host?.storage?.get(DEVICE_KEY);
+  const registered = accountID(device?.id) && accountID(device?.install);
+  if (!registered && (jar.length || path.startsWith('/luna/pc/me/'))) throw loginRequired();
   const body = JSON.stringify(value);
-  await accountRequest(path, {
+  return accountRequest(path, {
     aid: APP_ID, app_name: 'luna_pc', region: 'cn', geo_region: 'cn', os_region: 'cn', sim_region: '',
-    device_id: device.id, iid: device.install, cdid: '', fp: device.id, version_name: CLIENT_VERSION, version_code: '30070000',
+    ...(registered ? { device_id: device.id, iid: device.install, fp: device.id } : {}),
+    cdid: '', version_name: CLIENT_VERSION, version_code: '30070000',
     channel: 'official', build_mode: 'master', network_carrier: '', ac: 'wifi', tz_name: 'Asia/Shanghai', resolution: '',
     device_platform: 'windows', device_type: 'Windows', os_version: 'Windows 10',
   }, jar, { body, headers: { 'Content-Type': 'application/json; charset=utf-8', 'User-Agent': 'LunaPC/3.7.0(452316191)',
@@ -592,7 +595,7 @@ async function changePlatformPlaylist({ id, trackIds }, add) {
     const row = (await libraryRows(jar)).get(playlistID);
     if (!row || accountID(row.owner?.id) !== owner || ![2, 3, 11].includes(Number(row.type))) throw fail('只能添加到本人创建的普通汽水歌单');
     if (revision !== accountRevision) throw loginRequired();
-    await writeAccount(LIBRARY_PATH + '/media/' + (add ? 'append' : 'delete'), {
+    await pcRequest(LIBRARY_PATH + '/media/' + (add ? 'append' : 'delete'), {
       playlist_id: playlistID, media: ids.map(value => ({ id: value, type: 'track' })),
     }, jar);
   });
@@ -651,16 +654,22 @@ function collection(p) {
 
 async function discoveryRequest(path, body) {
   const revision = accountRevision;
+  const saved = storedAccount();
+  let firstUse;
   if (path === '/luna/feed/song-tab') {
-    const saved = storedAccount();
-    const data = await accountRequest('/luna/pc/feed/song-tab', {}, saved?.active ? [...saved.cookies] : [], {
-      body: JSON.stringify(body), headers: { 'Content-Type': 'application/json', 'User-Agent': 'LunaPC/3.7.0(452316191)' },
-    });
-    if (revision !== accountRevision) throw loginRequired();
-    return data;
+    if (!saved?.active) throw loginRequired();
+    if (!body.feed_preference) {
+      const device = host.storage.get(DEVICE_KEY);
+      const previous = host.storage.get('qishuiFeedFirstUse');
+      const known = previous?.deviceID === device?.id && Number.isSafeInteger(previous?.time) && previous.time > 0;
+      firstUse = known ? previous : { deviceID: device?.id, time: Math.floor(Date.now() / 1000) };
+      body = { ...body, did_first_use_time: firstUse.time, is_did_first_request: !known };
+    }
   }
-  const data = await request(path, body);
+  if (!['/luna/discover', '/luna/discover/mix', '/luna/feed/mode', '/luna/feed/song-tab', '/luna/feed/radio/tracks'].includes(path)) throw fail('不支持的发现接口');
+  const data = await pcRequest(path.replace('/luna/', '/luna/pc/'), body, saved?.active ? [...saved.cookies] : []);
   if (revision !== accountRevision) throw loginRequired();
+  if (firstUse) host.storage.set('qishuiFeedFirstUse', firstUse);
   return data;
 }
 

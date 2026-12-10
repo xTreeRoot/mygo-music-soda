@@ -29,7 +29,10 @@ def verify(platform, host, temporary):
     libc.strdup.argtypes = [ctypes.c_char_p]
     libc.strdup.restype = ctypes.c_void_p
     callback_type = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p)
-    saved = {}
+    saved = {
+        'qishuiDevice': {'version': 1, 'id': '1234567890123456', 'install': '123456789012345'},
+        'qishuiAccount': {'version': 1, 'id': '99', 'active': True, 'cookies': [{'name': 'sessionid', 'value': 'fixture', 'domain': 'api.qishui.com', 'path': '/'}]},
+    }
 
     def host_call(_opaque, operation, arguments):
         try:
@@ -88,18 +91,23 @@ def verify(platform, host, temporary):
             url = urllib.parse.urlsplit(event['url'])
             requests.append(url.path)
             body_in = json.loads(event.get('body') or '{}')
+            query = urllib.parse.parse_qs(url.query)
+            assert url.hostname == 'api.qishui.com'
+            assert query['device_id'] == ['1234567890123456'] and query['iid'] == ['123456789012345']
             cover = {'uri': 'cover', 'urls': ['https://p3-luna.douyinpic.com/img/'], 'template_prefix': 'tplv-b829550vbb'}
             def card(n):
                 return {'type': 'discover_radio', 'inner_block_id': str(n), 'resources': [{'type': 'radio', 'resource_id': str(n), 'style': {'title': '探索音乐', 'cover_url_list': [cover]}}]}
-            if url.path == '/luna/discover':
+            if url.path == '/luna/pc/discover':
                 body = {'blocks': [{'type': 'discover_playlist_mix', 'inner_block': [card(7713899103902269491)]}]}
-            elif url.path == '/luna/discover/mix':
+            elif url.path == '/luna/pc/discover/mix':
                 assert body_in['exposure_radio_list'] == ['7713899103902269491']
                 body = {'inner_block': [card(32)], 'has_more': False}
-            elif url.path == '/luna/feed/mode':
+            elif url.path == '/luna/pc/feed/mode':
                 body = {'feed_mode_block': [{'title': '场景音乐', 'feed_mode': [{'type': 'scene_mode', 'text': '模式', 'url_info': cover, 'entity': {'feed_scene_mode': {'scene_mode_id': n}}} for n in range(45)]}]}
             elif url.path == '/luna/pc/feed/song-tab':
-                body = {'items': [{'entity': {'track_wrapper': {'track': {'id': '123', 'name': '推荐歌曲', 'album': {'url_cover': cover}}}}}]}
+                preference = body_in.get('feed_preference', {})
+                track_id = '126' if preference.get('scene_mode_id') else '124' if preference.get('preference_mode') == 'familiar' else '125' if preference.get('preference_mode') == 'fresh' else '123'
+                body = {'items': [{'entity': {'track_wrapper': {'track': {'id': track_id, 'name': '推荐歌曲', 'album': {'url_cover': cover}}}}}]}
             else: raise AssertionError(url.path)
             answer = {'status': 200, 'url': event['url'], 'headers': {}, 'setCookies': [], 'body': json.dumps(body)}
             status = lib.mbjs_settle(pointer, event['id'], 1, json.dumps(answer).encode(), 100)
@@ -131,7 +139,13 @@ def verify(platform, host, temporary):
         assert len(stations) == 3 and all(s['imageUrl'] for s in stations)
         count = len(requests)
         assert call('stationNext', {'id': 'recommendations'})[0]['id'] == '123' and len(requests) == count
-        print('PASS', platform, 'native QuickJS: discovery/int64/covers/continuation/replay/45 modes/recommendation preview')
+        assert call('stationNext', {'id': 'preference:familiar'})[0]['id'] == '124' and len(requests) == count
+        assert call('stationNext', {'id': 'preference:fresh'})[0]['id'] == '125' and len(requests) == count
+        assert call('stationNext', {'id': 'scene:3'})[0]['id'] == '126'
+        home = call('home', {})
+        assert len(home['sections']) == 2 and 'stations' not in home['sections'][0]
+        assert len(home['sections'][-1]['stations']) == 3
+        print('PASS', platform, 'native QuickJS: PC identity/discovery paging/45 separate modes/three distinct recommendations/scene selection/preview reuse')
     finally:
         lib.mbjs_destroy(pointer)
 

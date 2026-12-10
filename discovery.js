@@ -70,15 +70,20 @@ export function createDiscovery({ request, image, song, fail, revision }) {
     return { title: '探索更多新模式', sections: [{ title: '探索更多新模式', playlists, links,
       ...(more ? { morePage: remember(state) } : {}) }] };
   }
-  async function modes(includeRecommendations = true) {
+  async function modes() {
     const data = await request('/luna/feed/mode', {});
     if (!Array.isArray(data.feed_mode_block)) throw fail('汽水音乐听歌模式响应无效');
-    return { title: '听歌模式', sections: [...(includeRecommendations ? [{ title: '推荐', stations: await stations() }] : []), ...data.feed_mode_block.map(block => ({ title: block.title,
+    const seen = new Set();
+    return { title: '听歌模式', sections: data.feed_mode_block.map(block => ({ title: block.title,
       stations: (block.feed_mode || []).filter(m => m.type === 'scene_mode').map(mode => {
         const selection = mode.entity?.feed_scene_mode;
-        const id = selection?.scene_mode_id != null ? 'scene:' + identity(selection.scene_mode_id) : 'preference:' + encodeURIComponent(selection?.sub_queue_type || '');
+        if (selection?.scene_mode_id == null && !selection?.sub_queue_type) throw fail('汽水音乐听歌模式参数无效');
+        const id = selection.scene_mode_id != null ? 'scene:' + identity(selection.scene_mode_id) : 'preference:' + encodeURIComponent(selection.sub_queue_type);
         return { name: mode.text, imageUrl: image(mode.url_info), id };
-      }) }))] };
+      }).filter(mode => {
+        if (seen.has(mode.id)) return false;
+        seen.add(mode.id); return true;
+      }) })).filter(section => section.stations.length) };
   }
   async function radioPage(state) {
     const data = await request('/luna/feed/radio/tracks', { ...state.selection, cursor: state.cursor || '' });
@@ -125,7 +130,7 @@ export function createDiscovery({ request, image, song, fail, revision }) {
     }
     if (page === 'recommended') return exploration(await request('/luna/discover', { first_request: true, pc_new_discover_request: true }), undefined, true);
     if (page === 'categories' || page === 'listening-modes' || page === 'scene-modes') {
-      return modes(page !== 'scene-modes');
+      return modes();
     }
     const radio = /^radio:(\d{1,32})\?(.{0,20000})$/.exec(page);
     if (radio) {
@@ -140,22 +145,26 @@ export function createDiscovery({ request, image, song, fail, revision }) {
   }
   async function home() {
     current();
-    const results = await Promise.allSettled([browse({ page: 'recommended' }), modes()]);
+    const results = await Promise.allSettled([browse({ page: 'recommended' }), stations()]);
     if (results.every(r => r.status === 'rejected')) throw results[0].reason;
-    return { title: '汽水音乐', sections: results.flatMap((result, index) => result.status === 'fulfilled'
-      ? result.value.sections.map(section => ({ ...section, playlists: section.playlists?.slice(0, 12), stations: section.stations?.slice(0, 12), links: section.links?.slice(0, 12), morePage: index ? 'listening-modes' : 'recommended' }))
-      : [{ title: index ? '听歌模式' : '探索更多新模式', empty: result.reason.message, morePage: index ? 'listening-modes' : 'recommended' }]) };
+    return { title: '汽水音乐', sections: results.flatMap((result, index) => {
+      if (result.status === 'rejected') return [{ title: index ? '推荐' : '探索更多新模式', empty: result.reason.message }];
+      if (index) return [{ title: '推荐', stations: result.value, moreBuiltin: 'stations' }];
+      return result.value.sections.map(section => ({ ...section, playlists: section.playlists?.slice(0, 12), links: section.links?.slice(0, 12), morePage: 'recommended' }));
+    }) };
   }
-  async function stationNext(id) {
-    current();
-    const started = epoch;
+  function feedState(id) {
     if (id !== 'recommendations' && !/^(scene:\d{1,15}|preference:[A-Za-z0-9_%.-]{1,384})$/.test(id)) throw fail('听歌模式编号无效');
     let state = feeds.get(id);
     if (!state) {
       while (feeds.size >= 64) feeds.delete(feeds.keys().next().value);
-      feeds.set(id, state = { count: 0, played: [] });
+      feeds.set(id, state = { count: 0, played: [], preview: null, done: false });
     }
-    if (state.preview) { const tracks = state.preview; state.preview = null; return tracks; }
+    return state;
+  }
+  async function feedBatch(id, state) {
+    const started = epoch;
+    if (state.done) return [];
     if (!state.pending) state.pending = (async () => {
       const feed_preference = id.startsWith('scene:') ? { scene_mode_id: Number(id.slice(6)) } : id.startsWith('preference:') ? { preference_mode: decodeURIComponent(id.slice(11)) } : undefined;
       const data = await request('/luna/feed/song-tab', { ...(feed_preference ? { feed_preference } : {}),
@@ -163,21 +172,32 @@ export function createDiscovery({ request, image, song, fail, revision }) {
         is_first_request: state.count === 0, is_did_first_request: false, feed_counts: { mix_session_count: state.count + 1 } });
       if (started !== revision()) throw fail('账号已切换，请重新打开听歌模式');
       const tracks = tracksOf(data);
-      state.count++; state.played = tracks.slice(-30);
+      state.count++;
+      const offered = new Map(state.played.map(track => [track.id, track]));
+      for (const track of tracks) { offered.delete(track.id); offered.set(track.id, track); }
+      state.played = [...offered.values()].slice(-30);
+      state.done = data.has_more === false;
       return tracks;
     })().finally(() => { state.pending = null; });
     return state.pending;
   }
+  async function stationNext(id) {
+    current();
+    const state = feedState(id);
+    if (state.preview) { const tracks = state.preview; state.preview = null; return tracks; }
+    return feedBatch(id, state);
+  }
   async function stations() {
     current();
+    const started = epoch;
     const rows = [{ id: 'recommendations', name: '播放推荐' }, { id: 'preference:familiar', name: '熟悉模式' }, { id: 'preference:fresh', name: '新鲜模式' }];
     return Promise.all(rows.map(async row => {
-      try {
-        const state = feeds.get(row.id);
-        const tracks = state?.preview || await stationNext(row.id);
-        feeds.get(row.id).preview = tracks;
-        return { ...row, imageUrl: tracks.find(t => t.album?.imageUrl)?.album.imageUrl };
-      } catch { return row; }
+      const state = feedState(row.id);
+      const tracks = state.preview || await feedBatch(row.id, state);
+      if (started !== revision()) throw fail('账号已切换，请重新打开推荐');
+      if (!tracks.length) throw fail('汽水音乐没有返回' + row.name + '的可播放歌曲');
+      state.preview = tracks;
+      return { ...row, imageUrl: tracks.find(t => t.album?.imageUrl)?.album.imageUrl };
     }));
   }
   return { home, browse, stations, stationNext };

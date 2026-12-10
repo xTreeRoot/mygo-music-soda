@@ -562,9 +562,11 @@ test('explicit logout clears only session and login registration then requires a
   const plugin = await import(`./index.js?test=${++sequence}`);
   await plugin.signIn();
   storage.set('user-preferences', { quality: 'high' });
+  storage.set('qishuiFeedFirstUse', { deviceID: 'fixture', time: 123 });
   plugin.signOutAndClearCache();
   assert.equal(storage.has('qishuiAccount'), false);
   assert.equal(storage.has('qishuiDevice'), false);
+  assert.equal(storage.has('qishuiFeedFirstUse'), false);
   assert.deepEqual(storage.get('user-preferences'), { quality: 'high' });
   const reopened = await import(`./index.js?test=${++sequence}`);
   requests.length = 0;
